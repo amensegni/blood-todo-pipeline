@@ -17,6 +17,10 @@ crumb_header=$(curl -s -c "$JAR" -b "$JAR" -u "$AUTH" "$JENKINS_URL/crumbIssuer/
   | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["crumbRequestField"] + ":" + d["crumb"])')
 
 # Credential: username/password stored by Jenkins, id ghcr-token.
+# Delete first so reruns replace the secret instead of keeping the old one.
+curl -s -c "$JAR" -b "$JAR" -u "$AUTH" -H "$crumb_header" -X POST \
+  "$JENKINS_URL/credentials/store/system/domain/_/credential/ghcr-token/doDelete" \
+  -o /dev/null || true
 curl -s -c "$JAR" -b "$JAR" -u "$AUTH" -H "$crumb_header" -X POST \
   --data-urlencode "json=$(python3 -c 'import json,os; print(json.dumps({"": "0", "credentials": {"scope": "GLOBAL", "id": "ghcr-token", "username": os.environ["GHCR_USER"], "password": os.environ["GHCR_TOKEN"], "description": "GHCR push token from local .env", "$class": "com.cloudbees.plugins.credentials.impl.UsernamePasswordCredentialsImpl"}}))')" \
   "$JENKINS_URL/credentials/store/system/domain/_/createCredentials" \
