@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/blood_todo_pipeline
+/todo
+
+# Secrets and local machine state. Never commit these.
+.env
+.review/
+jenkins_home/

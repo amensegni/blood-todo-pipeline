@@ -1,0 +1,8 @@
+.git
+.gitignore
+.env
+.review
+todo
+.blood
+.pytest_cache
+__pycache__

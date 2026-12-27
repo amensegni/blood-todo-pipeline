@@ -1,0 +1,155 @@
+namespace blood_todo_pipeline
+
+@derive(std.Json, Eq, Show)
+pub struct Todo {
+    id: u64,
+    title: str,
+    done: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TodoInput {
+    title: str
+}
+
+pub struct Store {
+    todos: Vec<Todo>,
+    next_id: u64
+}
+
+pub fn Store.new() -> Store {
+    Store { todos: [], next_id: 1 }
+}
+
+pub fn Store.add(mut s: Store, title: str) -> Todo {
+    let todo = Todo { id: s.next_id, title: title.clone(), done: false }
+    s.next_id += 1
+    s.todos.push(todo.clone())
+    todo
+}
+
+pub fn parse_title(body: str) -> Option<str> {
+    let input: Option<TodoInput> = try { .Some(std.json.decode<TodoInput>(body)?) } catch { std.json.Bad { .. } => .None }
+    match input {
+        .Some(i) => if i.title.trim().is_empty() { .None } else { .Some(i.title) }
+        .None => .None
+    }
+}
+
+// shortcut: one embedded page with inline JS, no frontend build step and no
+// separate static assets. Upgrade when the page needs routing or components.
+pub fn home_page() -> str {
+    """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>blood-todo-pipeline</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 32rem; margin: 2rem auto; padding: 0 1rem; }
+li { margin: 0.4rem 0; }
+</style>
+</head>
+<body>
+<h1>Todos</h1>
+<form id="add-form">
+<label for="title">New todo</label>
+<input id="title" name="title" type="text" required>
+<button type="submit">Add</button>
+</form>
+<p id="empty">No todos yet. Add one above.</p>
+<ul id="todos"></ul>
+<script>
+async function loadTodos() {
+  const res = await fetch("/todos");
+  const todos = await res.json();
+  const list = document.getElementById("todos");
+  list.replaceChildren();
+  document.getElementById("empty").hidden = todos.length > 0;
+  for (const todo of todos) {
+    const item = document.createElement("li");
+    item.textContent = todo.title;
+    list.appendChild(item);
+  }
+}
+document.getElementById("add-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = document.getElementById("title");
+  const title = input.value.trim();
+  if (!title) { return; }
+  await fetch("/todos", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ title: title })
+  });
+  input.value = "";
+  await loadTodos();
+});
+loadTodos();
+</script>
+</body>
+</html>
+"""
+}
+
+layer TodoApp: http.App {
+    let store: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex<Store>(Store.new())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/todos", 1)?
+        b.add(.Post, "/todos", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        match req.route_id {
+            0 => http.Response.text(200, home_page()).with_content_type("text/html; charset=utf-8"),
+            1 => {
+                let todos = std.sync.Shared.with_mutex(store, { s => s.todos.clone() })
+                http.Response.json(200, todos)
+            }
+            2 => {
+                let body = try { std.text.from_utf8_slice(req.body_bytes())? } catch { std.Malformed { .. } => return http.Response.text(400, "bad request: body is not text\n") }
+                match parse_title(body) {
+                    .Some(title) => {
+                        let made = std.sync.Shared.with_mutex(store, { mut s => s.add(title) })
+                        http.Response.json(201, made)
+                    }
+                    .None => http.Response.text(400, "bad request: expected {\"title\": \"...\"}\n")
+                }
+            }
+            _ => http.Response.text(404, "not found\n")
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, TodoApp } {
+        http.serve_with(8080, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?
+    }
+}
+
+test "store assigns increasing ids" {
+    let s = Store.new()
+    let a = s.add("milk")
+    let b = s.add("eggs")
+    assert a.id == 1 && a.title == "milk" && !a.done
+    assert b.id == 2
+    assert s.todos.len() == 2
+}
+
+test "home page is html with the app marker" {
+    let page = home_page()
+    assert page.contains("<title>blood-todo-pipeline</title>")
+    assert page.contains("id=\"todos\"") && page.contains("id=\"add-form\"")
+}
+
+test "parse_title accepts a title and rejects bad bodies" {
+    assert parse_title("{\"title\": \"milk\"}") == .Some("milk")
+    assert parse_title("{\"title\": \"\"}").is_none()
+    assert parse_title("not json").is_none()
+    assert parse_title("{}").is_none()
+}

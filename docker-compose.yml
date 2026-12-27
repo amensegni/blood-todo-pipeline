@@ -1,0 +1,27 @@
+services:
+  app:
+    build: .
+    image: blood-todo-pipeline:local
+    ports:
+      # Jenkins owns host port 8080 on this machine, so the app uses 18080.
+      - "18080:8080"
+
+  jenkins:
+    build: ./jenkins
+    user: root
+    env_file:
+      - .env
+    environment:
+      JAVA_OPTS: "-Djenkins.install.runSetupWizard=false"
+      CASC_JENKINS_CONFIG: /var/jenkins_casc
+    ports:
+      - "8080:8080"
+    volumes:
+      - jenkins_home:/var/jenkins_home
+      - ./jenkins/casc.yaml:/var/jenkins_casc/casc.yaml:ro
+      # The pipeline builds and pushes images with the host Docker daemon.
+      # workshop-note: local dev only. Do not expose this Jenkins publicly.
+      - /var/run/docker.sock:/var/run/docker.sock
+
+volumes:
+  jenkins_home:
