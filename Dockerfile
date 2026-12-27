@@ -33,7 +33,9 @@ RUN blood pkg fetch \
 
 FROM debian:trixie-slim AS runtime
 
-RUN groupadd --system app && useradd --system --gid app --no-create-home app
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system app && useradd --system --gid app --no-create-home app
 COPY --from=builder /out/todo /usr/local/bin/todo
 USER app
 EXPOSE 8080

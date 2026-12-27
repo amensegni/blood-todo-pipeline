@@ -1,99 +1,99 @@
 # blood-todo-pipeline
 
-A tiny todo web app written in Blood (0.0.23), built into a Docker image,
-and pushed to GHCR by a Jenkins pipeline running in Docker on this machine.
-The Blood server serves the page at `GET /` itself. Frontend choice: one
-self-contained HTML page with plain inline JavaScript, no frontend build
-step and no separate frontend server. shortcut: the page is a single
-embedded string in `main.blood`, and there is no done toggle or delete
-because the API has no update or delete endpoint yet. Upgrade both when the
-app needs them.
+A tiny todo web app written in Blood 0.0.23. The Blood server serves a self-contained
+HTML/JavaScript page and JSON API. The Docker image runs the compiled native
+binary as a non-root user. Jenkins builds and tests it, then pushes it to GHCR.
 
-Todos live in memory only. There is no database. Restarting the app clears
-every todo. That is deliberate for this phase.
+Without DATABASE_URL, the local demo uses an in-memory store. With a PostgreSQL
+connection URL, the database owns IDs and todos survive container restarts.
+Render deployments require DATABASE_URL to prevent accidental loss of data.
 
-## Run it locally
+## Local development
 
-With Docker:
+    docker build -t blood-todo-pipeline:local .
+    docker run --rm -p 18080:8080 blood-todo-pipeline:local
 
-```sh
-docker build -t blood-todo-pipeline:local .
-docker run --rm -p 18080:8080 blood-todo-pipeline:local
-```
+With Blood 0.0.23 and Clang 16 or newer installed:
 
-Then, from another terminal:
+    blood pkg fetch
+    blood check && blood lint && blood test
+    blood build -o ./todo && ./todo
 
-```sh
-curl http://127.0.0.1:18080/
-curl -X POST -H 'content-type: application/json' \
-  -d '{"title":"milk"}' http://127.0.0.1:18080/todos
-curl http://127.0.0.1:18080/todos
-```
+The server binds to 0.0.0.0:8080 by default, or the PORT environment variable.
+To test persistence, pass the connection string of a PostgreSQL database in the
+DATABASE_URL runtime environment variable. The app creates the todos table on
+startup if it does not exist. Never add database secrets to Git or the Dockerfile.
 
-Without Docker, with Blood 0.0.23 installed (`~/.blood/bin` on PATH) and
-Clang 16 or newer:
-
-```sh
-blood pkg fetch
-blood check && blood lint && blood test
-blood build -o ./todo && ./todo
-```
-
-The server binds `0.0.0.0:8080`. State is one in-memory list behind a mutex,
-with ids from a counter starting at 1. A POST body that is not JSON with a
-non-empty `title` gets a 400 response and changes nothing.
+    curl http://127.0.0.1:18080/
+    curl -X POST -H 'content-type: application/json' -d '{"title":"milk"}' http://127.0.0.1:18080/todos
+    curl http://127.0.0.1:18080/todos
 
 ## API
 
 | Request | Response |
 |---|---|
-| `GET /` | 200, `text/html` todo page (heading, add form, list, empty state). Inline JS loads `/todos`, renders titles with `textContent`, and posts new todos without a reload |
-| `GET /todos` | 200, JSON array of `{id, title, done}` |
-| `POST /todos` with `{"title": "..."}` | 201, the created todo as JSON |
-| `POST /todos` with any other body | 400, plain text |
+| GET / | HTML page with add form and list |
+| GET /todos | 200, JSON array of {id, title, done} |
+| POST /todos with a nonempty title | 201, created todo |
+| Invalid POST body | 400, no changes |
+| Database unavailable | 503, no silent fallback |
 
-## How the pipeline works
+The shared demo list has no user accounts or authentication. Do not enter
+sensitive information. Update and delete endpoints are not implemented.
 
-`docker-compose.yml` at the repo root runs two services. The `app` service
-is this API, on host port 18080. The `jenkins` service is Jenkins on host
-port 8080. `jenkins/casc.yaml` creates the admin user, and
-`jenkins/setup.sh` then creates the `ghcr-token` credential and the Pipeline
-job through the Jenkins API. Its admin password and its GHCR token come from
-a local `.env` file that is gitignored. Copy `.env.example` to `.env` and
-fill it in. Nothing secret is committed.
+## Jenkins
 
-The Jenkins job is a Pipeline job built from the `Jenkinsfile` in this repo.
-Each build does four things. It checks out this repo. It runs
-`docker build`, and the Dockerfile runs `blood check`, `blood lint`,
-`blood test`, and `blood build` inside the builder stage, so a red test
-fails the build. It logs in to GHCR with the `ghcr-token` credential and
-pushes `ghcr.io/amensegni/blood-todo-pipeline:latest` plus a tag with the
-short git SHA. The last stage, deploy, is present but disabled.
+Docker Compose runs the app on host port 18080 and Jenkins on port 8080.
+Copy .env.example to .env and fill in the local Jenkins and GHCR credentials.
+Run docker compose up -d jenkins and jenkins/setup.sh to create the
+ghcr-token credential and Pipeline job. Jenkins mounts the host Docker socket
+for local development. Do not expose the Jenkins controller publicly.
 
-Jenkins mounts the host Docker socket, so pipeline builds use this machine's
-Docker daemon. That is local development convenience. Do not expose this
-Jenkins to a public network.
+The pipeline checks out the repo, runs the Dockerfile's Blood check, lint, test,
+and build, publishes latest and the short Git SHA to GHCR, and optionally
+requests a Render deploy.
 
-## Not done yet
+## Free Render deployment
 
-Phase 2 is the EC2 deploy stage. It still needs, from the repo owner:
+The render.yaml Blueprint specifies a free Docker web service and a free
+PostgreSQL 17 database in the same region. The database accepts only private
+network traffic. Render injects DATABASE_URL without committing credentials.
+Create the Blueprint from this repository in the Render dashboard. The first
+deployment builds the Dockerfile from the selected Git commit.
 
-- An AWS account, with AWS CLI credentials Jenkins can use.
-- The DuckDNS name `blood-todo-pipeline.duckdns.org` created, with its
-  token stored in Jenkins credentials (never in git).
-- The deploy stage in the `Jenkinsfile` enabled. It is currently skipped,
-  with a TODO comment at the stage.
+Render Free sleeps after 15 minutes of inactivity. The database preserves
+todos across app restarts and redeployments. The included free Render Postgres
+database expires after 30 days. For longer-lived storage use a separate
+persistent PostgreSQL provider and set DATABASE_URL to its connection string.
+For external databases use a verified TLS connection. Blood's native TLS and
+cryptography are unaudited/pre-alpha; this is a classroom demo, not a production
+service.
 
-No EC2 instance has been created in phase 1 and no AWS resources are assumed
-anywhere in this repo.
+### Deploy through Jenkins
 
-## Layout
+In Render, copy the web service's secret Deploy Hook into Jenkins as a
+Secret text credential named render-deploy-hook. Never commit its value.
+Keep Render auto-deploys off (the Blueprint already does this). Start the
+Jenkins Pipeline with DEPLOY_RENDER selected and RENDER_SOURCE=git.
+After publishing the image, Jenkins requests deployment of the exact Git
+commit. Render builds the same Dockerfile.
 
-- `main.blood` is the whole app. The `TodoApp` layer holds the in-memory
-  store. Tests for the id counter and the body parser sit at the bottom.
-- `package.blood` declares the `http` dependency and the caps it needs.
-- `Dockerfile` is a two-stage build. The builder verifies the Blood 0.0.23
-  release archive against `SHA256SUMS.txt`, runs check, lint, test, and
-  build, and the runtime stage is slim Debian with only the binary, running
-  as a non-root user.
-- `jenkins/casc.yaml` is the Jenkins Configuration as Code file.
+Alternatively, create an image-backed Render service using a read-only
+registry credential for the private GHCR package and DATABASE_URL.
+Select RENDER_SOURCE=image to request deployment of the newly published
+short-SHA image rather than a separate Docker build.
+
+Jenkins confirms the deploy request was accepted; the Render dashboard reports
+the actual deployment result. Keep Jenkins local. No need for a VM or to
+change the GHCR package visibility.
+
+## Persistence regression test
+
+With the native binary built, set TEST_DATABASE_URL to an empty, disposable
+PostgreSQL database and run:
+
+    python3 test-persistence.py ./todo
+
+The test creates a todo, rejects invalid input, stops and restarts the app,
+then checks that the row and ID survive and a subsequent ID increases.
+It also verifies that a Render process refuses to start without DATABASE_URL.

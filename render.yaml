@@ -1,0 +1,20 @@
+# Free demo deployment. The free Render Postgres database expires after 30 days.
+services:
+  - type: web
+    name: blood-todo-pipeline
+    runtime: docker
+    plan: free
+    region: frankfurt
+    autoDeployTrigger: "off"
+    healthCheckPath: /
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: blood-todo-db
+          property: connectionString
+databases:
+  - name: blood-todo-db
+    plan: free
+    region: frankfurt
+    postgresMajorVersion: "17"
+    ipAllowList: []

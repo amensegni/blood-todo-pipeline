@@ -62,6 +62,7 @@ li { margin: 0.4rem 0; }
 <script>
 async function loadTodos() {
   const res = await fetch("/todos");
+  if (!res.ok) { throw new Error("Could not load todos"); }
   const todos = await res.json();
   const list = document.getElementById("todos");
   list.replaceChildren();
@@ -77,22 +78,58 @@ document.getElementById("add-form").addEventListener("submit", async (event) => 
   const input = document.getElementById("title");
   const title = input.value.trim();
   if (!title) { return; }
-  await fetch("/todos", {
+  const res = await fetch("/todos", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ title: title })
   });
+  if (!res.ok) { alert("Could not save todo. Please retry."); return; }
   input.value = "";
   await loadTodos();
 });
-loadTodos();
+loadTodos().catch(() => { document.getElementById("empty").textContent = "Could not load todos. Refresh to retry."; });
 </script>
 </body>
 </html>
 """
 }
 
-layer TodoApp: http.App {
+// The database owns IDs and rows, so a new container never resets the list.
+priv fn db_query(url: str, statement: str, params: [pg.Param]) -> pg.QueryResult
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    let cfg = pg.Config.from_url(url)?
+    let conn = pg.connect(cfg)?
+    let result: Result<pg.QueryResult, pg.Error> = try { .Ok(conn.query(statement, params, 1u64, .None)?) } catch { e => .Err(e) }
+    conn.close()
+    result?
+}
+
+priv fn db_init(url: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    let _ = db_query(url, "CREATE TABLE IF NOT EXISTS todos (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, title TEXT NOT NULL, done BOOLEAN NOT NULL DEFAULT FALSE)", [])?
+}
+
+priv fn db_json(result: pg.QueryResult) -> str fails { pg.Error } {
+    let row = try { result.rows.get(0u64)? } catch { std.NotFound { .. } => fail pg.Error.Codec("missing result") }
+    let cell = try { row.get(0u64)? } catch { std.NotFound { .. } => fail pg.Error.Codec("missing column") }
+    let .Some(value) = cell else { fail pg.Error.Codec("null result") }
+    try { std.text.from_utf8_slice(value.view_of())? } catch { std.Malformed { .. } => fail pg.Error.Codec("invalid database text") }
+}
+
+priv fn db_list(url: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    let result = db_query(url, "SELECT COALESCE(json_agg(row_to_json(t) ORDER BY t.id), '[]'::json)::text FROM (SELECT id, title, done FROM todos) t", [])?
+    db_json(result)?
+}
+
+priv fn db_add(url: str, title: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    let result = db_query(url, "WITH inserted AS (INSERT INTO todos(title) VALUES ($1) RETURNING id, title, done) SELECT row_to_json(inserted)::text FROM inserted", [pg.Param.text(title)])?
+    db_json(result)?
+}
+
+priv fn db_unavailable() -> http.Response {
+    http.Response.text(503, "database unavailable\n")
+}
+
+layer TodoApp(database_url: Option<str>): http.App needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
     let store: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex<Store>(Store.new())
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -108,15 +145,25 @@ layer TodoApp: http.App {
         match req.route_id {
             0 => http.Response.text(200, home_page()).with_content_type("text/html; charset=utf-8"),
             1 => {
-                let todos = std.sync.Shared.with_mutex(store, { s => s.todos.clone() })
-                http.Response.json(200, todos)
+                match database_url {
+                    .Some(url) => try { http.Response.text(200, db_list(url)?).with_content_type("application/json") } catch { e => { std.sys.Stdio.eprintln("database request failed"); db_unavailable() } }
+                    .None => {
+                        let todos = std.sync.Shared.with_mutex(store, { s => s.todos.clone() })
+                        http.Response.json(200, todos)
+                    }
+                }
             }
             2 => {
                 let body = try { std.text.from_utf8_slice(req.body_bytes())? } catch { std.Malformed { .. } => return http.Response.text(400, "bad request: body is not text\n") }
                 match parse_title(body) {
                     .Some(title) => {
-                        let made = std.sync.Shared.with_mutex(store, { mut s => s.add(title) })
-                        http.Response.json(201, made)
+                        match database_url {
+                            .Some(url) => try { http.Response.text(201, db_add(url, title)?).with_content_type("application/json") } catch { e => { std.sys.Stdio.eprintln("database request failed"); db_unavailable() } }
+                            .None => {
+                                let made = std.sync.Shared.with_mutex(store, { mut s => s.add(title) })
+                                http.Response.json(201, made)
+                            }
+                        }
                     }
                     .None => http.Response.text(400, "bad request: expected {\"title\": \"...\"}\n")
                 }
@@ -126,9 +173,23 @@ layer TodoApp: http.App {
     }
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, TodoApp } {
-        http.serve_with(8080, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?
+pub fn main() fails { std.sys.IoError, http.RouteConflict, pg.Error } {
+    provide { std.sys.Host } {
+        let database_url = std.sys.Env.var_non_empty("DATABASE_URL")
+        if std.sys.Env.var_non_empty("RENDER").is_some() && database_url.is_none() {
+            fail pg.Error.Config("DATABASE_URL is required on Render")
+        }
+        let raw_port = std.sys.Env.var_non_empty("PORT") ?? "8080"
+        let port = try { std.num.parse_u64(raw_port)? } catch { _ => fail pg.Error.Config("invalid PORT") }
+        if port == 0 || port > 65535 {
+            fail pg.Error.Config("PORT must be between 1 and 65535")
+        }
+        if database_url is .Some(url) {
+            try { db_init(url)? } catch { _ => fail pg.Error.Config("database initialization failed") }
+        }
+        provide { TodoApp(database_url) } {
+            http.serve_with(port.to_u16(), http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?
+        }
     }
 }
 
