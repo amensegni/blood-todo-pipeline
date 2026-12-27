@@ -56,9 +56,11 @@ non-empty `title` gets a 400 response and changes nothing.
 
 `docker-compose.yml` at the repo root runs two services. The `app` service
 is this API, on host port 18080. The `jenkins` service is Jenkins on host
-port 8080, configured from `jenkins/casc.yaml`. Its admin password and its
-GHCR token come from a local `.env` file that is gitignored. Copy
-`.env.example` to `.env` and fill it in. Nothing secret is committed.
+port 8080. `jenkins/casc.yaml` creates the admin user, and
+`jenkins/setup.sh` then creates the `ghcr-token` credential and the Pipeline
+job through the Jenkins API. Its admin password and its GHCR token come from
+a local `.env` file that is gitignored. Copy `.env.example` to `.env` and
+fill it in. Nothing secret is committed.
 
 The Jenkins job is a Pipeline job built from the `Jenkinsfile` in this repo.
 Each build does four things. It checks out this repo. It runs
